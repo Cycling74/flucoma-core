@@ -62,7 +62,7 @@ public:
     logMagIn = 20 * mag.max(epsilon).log10();
 
     auto tmpPeaks =
-        mPeakDetection.process(logMagIn, 0, detectionThreshold, true, sortBy);
+        mPeakDetection.process(logMagIn, 0, detectionThreshold, true, sortBy, alloc);
 
     index maxNumOut = std::min<index>(freqOut.size(), asSigned(tmpPeaks.size()));
 
