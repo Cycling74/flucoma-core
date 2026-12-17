@@ -10,7 +10,7 @@ namespace fluid {
 
 struct FallbackAllocator
 {
-  using is_stateful = std::false_type;
+  using is_stateful = std::true_type;
   
   template<typename RawAlloc>
   FallbackAllocator(RawAlloc&& r):mAlloc{std::forward<RawAlloc>(r)} {}
