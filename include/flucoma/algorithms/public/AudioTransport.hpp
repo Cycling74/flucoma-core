@@ -263,7 +263,7 @@ public:
       placeMass(m2, interpolatedBin, interpolation * std::get<2>(t) / m2.mass,
                 centerPhase, in2, result, nextPhase, newAmplitudes, newPhases);
     }
-    mPhase = newPhases;
+    mPhase.head(mBins) = newPhases;
     return result;
   }
 
