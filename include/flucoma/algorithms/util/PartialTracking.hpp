@@ -20,6 +20,7 @@ Capability through Linear Programming". Proceedings of DAFx-2018.
 #include "../../data/FluidMemory.hpp"
 #include <Eigen/Core>
 #include <cmath>
+#include <cstdint>
 #include <queue>
 
 namespace fluid {
@@ -32,17 +33,22 @@ struct SinePeak
   bool   assigned;
 };
 
+/* Frame numbers, track ids and a track's peak count grow for as long as the
+   tracker runs, so they are 64 bits wide wherever `index` is not. */
+using TrackCount = std::int64_t;
+
 /* A track's header. Its peaks are the last `history` frames of the track, kept
    in a ring of the tracker's slot storage (see PartialTracking). */
 struct SineTrack
 {
-  index startFrame;
-  index endFrame;
-  bool  active;
-  bool  assigned;
-  index trackId;
-  index slot;  // the ring this track owns
-  index count; // peaks pushed so far; peak j of the track is entry j % history
+  TrackCount startFrame;
+  TrackCount endFrame;
+  bool       active;
+  bool       assigned;
+  TrackCount trackId;
+  index      slot;  // the ring this track owns
+  TrackCount count; // peaks pushed so far; peak j of the track is entry j %
+                    // history
 };
 
 /* Every container is sized when the tracker is constructed, from the largest
@@ -102,7 +108,7 @@ public:
   index evictions() const { return mEvictions; }
   index droppedBirths() const { return mDroppedBirths; }
   index highWaterTracks() const { return mHighWaterTracks; }
-  index trackIdsIssued() const { return mLastTrackId - 1; }
+  TrackCount trackIdsIssued() const { return mLastTrackId - 1; }
   index historyMisses() const { return mHistoryMisses; }
 
   void processFrame(vector<SinePeak>& peaks, double maxAmp,
@@ -152,7 +158,7 @@ public:
   void getActivePeaks(vector<SinePeak>& sinePeaks)
   {
     sinePeaks.clear();
-    index latencyFrame = mCurrentFrame - mMinTrackLength;
+    TrackCount latencyFrame = mCurrentFrame - mMinTrackLength;
     if (latencyFrame < 0) return;
     for (index i = 0; i < mNumTracks; i++)
     {
@@ -162,7 +168,7 @@ public:
       if (track.endFrame >= 0 &&
           track.endFrame - track.startFrame < mMinTrackLength)
         continue;
-      index j = latencyFrame - track.startFrame;
+      TrackCount j = latencyFrame - track.startFrame;
       // The track keeps its last mHistory peaks: j is in range unless the
       // minimum track length grew past the ring (it is clamped by the caller).
       if (j < track.count - mHistory || j >= track.count)
@@ -175,9 +181,10 @@ public:
   }
 
 private:
-  SinePeak& peakAt(const SineTrack& track, index j)
+  SinePeak& peakAt(const SineTrack& track, TrackCount j)
   {
-    return mRing[asUnsigned(track.slot * mHistory + j % mHistory)];
+    return mRing[asUnsigned(track.slot * mHistory +
+                            static_cast<index>(j % mHistory))];
   }
 
   void push(SineTrack& track, const SinePeak& peak)
@@ -195,7 +202,7 @@ private:
      the capacity (see trackCapacity) is reached, which valid input at a
      constant minTrackLength cannot do, the dead track waiting longest is
      dropped to make room; with none dead the birth is dropped. */
-  SineTrack* newTrack(index startFrame, index id)
+  SineTrack* newTrack(TrackCount startFrame, TrackCount id)
   {
     if (mNumFree == 0 || mNumTracks == mCapacity)
     {
@@ -277,7 +284,7 @@ private:
     ScopedEigenMap<ArrayXd> peakAmps(M, alloc);
     ScopedEigenMap<ArrayXd> prevFreqs(N, alloc);
     ScopedEigenMap<ArrayXd> prevAmps(N, alloc);
-    vector<index>           trackAssignment(asUnsigned(M), -1, alloc);
+    vector<TrackCount>      trackAssignment(asUnsigned(M), -1, alloc);
     if (sinePeaks.size() > 0)
     {
       for (index i = 0; i < M; i++)
@@ -454,7 +461,7 @@ private:
   index              mHistory;
   index              mCapacity;
   index              mMinTrackLength{15};
-  index              mCurrentFrame{0};
+  TrackCount         mCurrentFrame{0};
   vector<SineTrack>  mTracks; // mNumTracks of them, in birth order
   index              mNumTracks{0};
   vector<SinePeak>   mRing;   // mCapacity rings of mHistory peaks
@@ -462,7 +469,7 @@ private:
   index              mNumFree{0};
   bool               mInitialized{false};
   vector<SinePeak>   mPrevPeaks;
-  vector<index>      mPrevTracks;
+  vector<TrackCount> mPrevTracks;
   index              mNumPrev{0};
   double mZetaA{0};
   double mVarA{0};
@@ -470,7 +477,7 @@ private:
   double mVarF{0};
   double mDelta{0};
   double mPrevMaxAmp{0};
-  index  mLastTrackId{1};
+  TrackCount mLastTrackId{1};
   double mBirthLowThreshold{-24.};
   double mBirthHighThreshold{-60.};
   double mBirthRange{36.};

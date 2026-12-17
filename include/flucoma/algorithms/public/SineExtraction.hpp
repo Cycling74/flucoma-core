@@ -229,7 +229,7 @@ private:
   index                   mMaxPeaks;
   PartialTracking         mTracking;
   index                   mBins{513};
-  index                   mCurrentFrame{0};
+  TrackCount              mCurrentFrame{0};
   index                   mRingFrames;
   vector<std::complex<double>> mRing; // the frames waiting for their tracks
   index                   mHead{0};
