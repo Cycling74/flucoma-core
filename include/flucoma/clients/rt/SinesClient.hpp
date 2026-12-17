@@ -46,7 +46,8 @@ constexpr auto SineParams = defineParameters(
                Min(-144), Max(0)),
     FloatParam("birthHighThreshold", "Track Birth High Frequency Threshold",
                -60, Min(-144), Max(0)),
-    LongParam("minTrackLen", "Minimum Track Length", 15, Min(1)),
+    LongParamRuntimeMax("minTrackLen", "Minimum Track Length", 15,
+                        DefaultMax(50), Min(1)),
     EnumParam("trackMethod", "Tracking Method", 0, "Greedy", "Hungarian"),
     FloatParam("trackMagRange", "Tracking Magnitude Range (dB)", 15., Min(1.),
                Max(200.)),
@@ -79,7 +80,8 @@ public:
   SinesClient(ParamSetViewType& p, FluidContext& c)
       : mParams(p), mSTFTBufferedProcess{get<kFFT>(), 1, 2, c.hostVectorSize(),
                                          c.allocator()},
-        mSinesExtractor{get<kFFT>().max(), c.allocator()}
+        mSinesExtractor{get<kFFT>().max(), get<kMinTrackLen>().max(),
+                        c.allocator()}
   {
     audioChannelsIn(1);
     audioChannelsOut(2);

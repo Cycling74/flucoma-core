@@ -460,13 +460,23 @@ public:
       mMax(max), mInitialValue{mValue}
   {}
 
+  // defaultMax is the maximum when none is given (max < 0), unless the initial
+  // value is larger
+  constexpr LongRuntimeMaxParam(index val, index max, index defaultMax)
+    : mValue(val),
+      mMax(max), mInitialValue{mValue}, mDefaultMax{defaultMax}
+  {}
+
   constexpr LongRuntimeMaxParam(index val): LongRuntimeMaxParam(val,-1){}
   //todo do I need this?
   LongRuntimeMaxParam(std::reference_wrapper<index> val): LongRuntimeMaxParam(val.get(),-1){}
 
   index operator()() const  { return mValue; }
   operator fluid::index() const {return mValue; }
-  index max() const { return mMax < 0 ? mInitialValue : mMax; }
+  index max() const
+  {
+    return mMax < 0 ? std::max(mInitialValue, mDefaultMax) : mMax;
+  }
   index maxRaw() const { return mMax; }
   
   void set(index val)
@@ -517,6 +527,14 @@ private:
   index mValue;
   index mMax;
   index mInitialValue;
+  index mDefaultMax{-1};
+};
+
+// The maximum of a LongParamRuntimeMax when the user gives none
+struct DefaultMax
+{
+  constexpr DefaultMax(index v) : value(v) {}
+  index value;
 };
 
 struct LongRuntimeMaxT: ParamTypeBase
@@ -525,6 +543,11 @@ struct LongRuntimeMaxT: ParamTypeBase
   constexpr LongRuntimeMaxT(const char* name, const char* displayName,
                            index defaultValue)
        : ParamTypeBase(name, displayName), defaultValue(defaultValue,-1)
+  {}
+  constexpr LongRuntimeMaxT(const char* name, const char* displayName,
+                           index defaultValue, DefaultMax defaultMax)
+       : ParamTypeBase(name, displayName),
+         defaultValue(defaultValue, -1, defaultMax.value)
   {}
   const index fixedSize = 2;
   const type  defaultValue;
@@ -640,6 +663,15 @@ constexpr ParamSpec<LongRuntimeMaxT,IsPrimary,LongRuntimeMaxParam::RuntimeMaxCon
 LongParamRuntimeMax(const char* name, const char* displayName, index defaultValue,  const Constraints&&...c)
 {
   return { LongRuntimeMaxT(name, displayName,defaultValue),
+            std::make_tuple(LongRuntimeMaxParam::RuntimeMaxConstraint(), std::forward<const Constraints>(c)...),
+            IsPrimary()};
+}
+
+template<typename IsPrimary = Fixed<false>, typename...Constraints>
+constexpr ParamSpec<LongRuntimeMaxT,IsPrimary,LongRuntimeMaxParam::RuntimeMaxConstraint,Constraints...>
+LongParamRuntimeMax(const char* name, const char* displayName, index defaultValue, DefaultMax defaultMax, const Constraints&&...c)
+{
+  return { LongRuntimeMaxT(name, displayName, defaultValue, defaultMax),
             std::make_tuple(LongRuntimeMaxParam::RuntimeMaxConstraint(), std::forward<const Constraints>(c)...),
             IsPrimary()};
 }
