@@ -171,7 +171,7 @@ private:
     index halfBW = transformSize / 2;
     mWindowTransform.head(transformSize) = ArrayXd::Zero(transformSize);
     ScopedEigenMap<ArrayXd> window(ArrayXd::Zero(windowSize), alloc);
-    FFT                     fft(transformSize);
+    FFT                     fft(transformSize, alloc);
     WindowFuncs::map()[WindowFuncs::WindowTypes::kHann](windowSize, window);
     ScopedEigenMap<ArrayXcd> transform(transformSize / 2 + 1, alloc);
     transform = fft.process(Eigen::Map<ArrayXd>(window.data(), windowSize));
