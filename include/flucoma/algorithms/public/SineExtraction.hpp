@@ -35,29 +35,32 @@ class SineExtraction
   template <typename T>
   using vector = rt::vector<T>;
 
-  using Queue = rt::queue<ScopedEigenMap<ArrayXcd>>;
-
-  Queue makeEmptyQueue(Allocator& alloc)
-  {
-    return Queue{rt::deque<ScopedEigenMap<ArrayXcd>>(alloc)};
-  }
-
-
 public:
-  SineExtraction(index maxFFT, Allocator& alloc)
-      : mTracking(alloc), mBuf{makeEmptyQueue(alloc)},
-        mWindowTransform(maxFFT, alloc)
+  /* Everything that outlives a call is allocated here from `persistent`, sized
+     for fft sizes up to maxFFT, minimum track lengths up to maxMinTrackLength
+     and at most maxPeaks (default maxFFT / 4, the most a frame can hold) peaks
+     per frame; the allocator given to processFrame serves temporaries only. */
+  SineExtraction(index maxFFT, index maxMinTrackLength, Allocator& persistent,
+                 index maxPeaks = 0)
+      : mMaxPeaks(maxPeaks > 0 ? maxPeaks : maxFFT / 4),
+        mTracking(mMaxPeaks, maxMinTrackLength, persistent),
+        mRingFrames(maxMinTrackLength + 1),
+        mRing(asUnsigned(mRingFrames * (maxFFT / 2 + 1)), persistent),
+        mWindowTransform(maxFFT, persistent)
   {}
 
+  /* A frame is the bins of the FFT; the most that can wait is maxMinTrackLength
+     + 1. Not for use on the audio thread: computing the window transform
+     builds an FFT. */
   void init(index windowSize, index fftSize, index transformSize,
-            Allocator& alloc)
+            Allocator& persistent)
   {
     mBins = fftSize / 2 + 1;
     mCurrentFrame = 0;
-    mBuf = makeEmptyQueue(alloc);
-    //    mBuf = std::queue<ArrayXcd>();
+    mCount = 0;
+    mHead = 0;
     mScale = 1.0 / (windowSize / 4.0); // scale to original amplitude
-    computeWindowTransform(windowSize, transformSize, alloc);
+    computeWindowTransform(windowSize, transformSize, persistent);
     mTracking.init();
     mWindowBinIncr = mWindowTransform.size() / (mBins - 1) / 2;
     mInvWindowBinIncr = 1.0 / mWindowBinIncr;
@@ -74,15 +77,14 @@ public:
     assert(mInitialized);
     using namespace Eigen;
     index                    fftSize = 2 * (mBins - 1);
-    ScopedEigenMap<ArrayXcd> frame(in.size(), alloc);
+    minTrackLength = std::min(std::max<index>(minTrackLength, 1),
+                              mTracking.maxMinTrackLength());
+
+    if (minTrackLength != mTracking.minTrackLength()) { mCount = 0; }
+
+    Eigen::Map<ArrayXcd> frame(slot((mHead + mCount) % mRingFrames), mBins);
     frame = _impl::asEigen<Array>(in);
-
-    if (minTrackLength != mTracking.minTrackLength())
-    {
-      mBuf = makeEmptyQueue(alloc);
-    }
-
-    mBuf.push(frame);
+    mCount++;
     ScopedEigenMap<ArrayXd> mag(in.size(), alloc);
     mag = frame.abs().real();
     mag = mag * mScale;
@@ -90,11 +92,18 @@ public:
     logMag = 20 * mag.max(epsilon).log10();
 
     vector<SinePeak> peaks(0, alloc);
-    auto tmpPeaks = mPeakDetection.process(logMag, 0, -infinity, true, false);
+    peaks.reserve(asUnsigned(mMaxPeaks));
+    auto tmpPeaks =
+        mPeakDetection.process(logMag, 0, -infinity, true, false, alloc);
     for (auto p : tmpPeaks)
     {
       if (p.second > detectionThreshold)
       {
+        if (asSigned(peaks.size()) >= mMaxPeaks)
+        {
+          mPeaksDropped++;
+          continue;
+        }
         double hz = sampleRate * p.first / fftSize;
         peaks.push_back({hz, p.second, false});
       }
@@ -104,23 +113,25 @@ public:
     mTracking.processFrame(peaks, maxAmp, minTrackLength, birthLowThreshold,
                            birthHighThreshold, trackMethod, zetaA, zetaF, delta,
                            alloc);
-    vector<SinePeak>        sinePeaks = mTracking.getActivePeaks(alloc);
+    vector<SinePeak> sinePeaks(0, alloc);
+    sinePeaks.reserve(asUnsigned(mMaxPeaks));
+    mTracking.getActivePeaks(sinePeaks);
     ScopedEigenMap<ArrayXd> frameSines(mBins, alloc);
     frameSines.setZero();
     for (auto& p : sinePeaks)
     {
-      frameSines += synthesizePeak(p, sampleRate, bandwidth, alloc);
+      synthesizePeak(frameSines, p, sampleRate, bandwidth);
     }
     ScopedEigenMap<ArrayXXcd> result(mBins, 2, alloc);
-    if (asSigned(mBuf.size()) <= mTracking.minTrackLength())
+    if (mCount <= mTracking.minTrackLength())
     {
       result.col(0).setZero();
       result.col(1).setZero();
     }
     else
     {
-      ScopedEigenMap<ArrayXcd>& resultFrame = mBuf.front();
-      ScopedEigenMap<ArrayXd>   resultMag(resultFrame.size(), alloc);
+      Eigen::Map<ArrayXcd>    resultFrame(slot(mHead), mBins);
+      ScopedEigenMap<ArrayXd> resultMag(resultFrame.size(), alloc);
       resultMag = resultFrame.abs().real();
       for (index i = 0; i < mBins; i++)
       {
@@ -136,7 +147,8 @@ public:
           result(i, 1) = resultFrame(i) * (1 - sineWeight);
         }
       }
-      mBuf.pop();
+      mHead = (mHead + 1) % mRingFrames; // pop
+      mCount--;
     }
     mTracking.prune();
     _impl::asEigen<Array>(out) = result;
@@ -147,7 +159,12 @@ public:
 
   bool initialized() const { return mInitialized; }
 
+  const PartialTracking& tracking() const { return mTracking; }
+  index                  peaksDropped() const { return mPeaksDropped; }
+
 private:
+  std::complex<double>* slot(index i) { return mRing.data() + i * mBins; }
+
   void computeWindowTransform(index windowSize, index transformSize,
                               Allocator& alloc)
   {
@@ -173,13 +190,16 @@ private:
     return mWindowTransform(floor) + frac * mInvWindowBinIncr * dY;
   }
 
-  ScopedEigenMap<ArrayXd> synthesizePeak(SinePeak p, double sampleRate,
-                                         index bandwidth, Allocator& alloc)
+  /* Adds the peak's window transform to `sine`. Each bin is written by at
+     most one of the two loops, so adding the value in place is the same sum as
+     adding a separate array that is zero elsewhere (the product is a statement
+     of its own so that it is rounded before the add, as it was when stored). */
+  void synthesizePeak(ScopedEigenMap<ArrayXd>& sine, SinePeak p,
+                      double sampleRate, index bandwidth)
   {
     using namespace std;
-    index                   halfBW = bandwidth / 2;
-    ScopedEigenMap<ArrayXd> sine(mBins, alloc);
-    double                  freqBin = p.freq * 2 * (mBins - 1) / sampleRate;
+    index  halfBW = bandwidth / 2;
+    double freqBin = p.freq * 2 * (mBins - 1) / sampleRate;
     if (freqBin >= mBins - 1) freqBin = mBins - 1;
     if (freqBin < 0) freqBin = 0;
     index  freqBinFloor = lrint(floor(freqBin));
@@ -191,7 +211,8 @@ private:
                                 i < min(freqBinCeil + halfBW, mBins - 1);
          i++, pos += mWindowBinIncr)
     {
-      sine[i] = amp * interpolateWindow(pos);
+      const double v = amp * interpolateWindow(pos); // its own statement: not fused into the add
+      sine[i] += v;
     }
     pos = (mWindowTransform.size() / 2) -
           ((freqBin - freqBinFloor) * mWindowBinIncr);
@@ -199,21 +220,26 @@ private:
          pos > 1 && i > max(freqBinFloor - halfBW, asSigned(0));
          i--, pos -= mWindowBinIncr)
     {
-      sine[i] = amp * interpolateWindow(pos);
+      const double v = amp * interpolateWindow(pos); // its own statement: not fused into the add
+      sine[i] += v;
     }
-    return sine;
   }
 
   PeakDetection           mPeakDetection;
+  index                   mMaxPeaks;
   PartialTracking         mTracking;
   index                   mBins{513};
   index                   mCurrentFrame{0};
-  Queue                   mBuf;
+  index                   mRingFrames;
+  vector<std::complex<double>> mRing; // the frames waiting for their tracks
+  index                   mHead{0};
+  index                   mCount{0};
   ScopedEigenMap<ArrayXd> mWindowTransform;
   double                  mScale{1.0};
   bool                    mInitialized{false};
   double                  mWindowBinIncr;
   double                  mInvWindowBinIncr;
+  index                   mPeaksDropped{0};
 };
 } // namespace algorithm
 } // namespace fluid

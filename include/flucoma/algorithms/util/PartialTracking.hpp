@@ -32,26 +32,24 @@ struct SinePeak
   bool   assigned;
 };
 
+/* A track's header. Its peaks are the last `history` frames of the track, kept
+   in a ring of the tracker's slot storage (see PartialTracking). */
 struct SineTrack
 {
-
-  SineTrack(Allocator& alloc) : peaks(alloc) {}
-
-  SineTrack(rt::vector<SinePeak>&& p, index s, index e, bool a, bool ass,
-            index t)
-      : peaks{p}, startFrame{s}, endFrame{e}, active{a}, assigned{ass}, trackId{
-                                                                            t}
-  {}
-
-  rt::vector<SinePeak> peaks;
-
   index startFrame;
   index endFrame;
   bool  active;
   bool  assigned;
   index trackId;
+  index slot;  // the ring this track owns
+  index count; // peaks pushed so far; peak j of the track is entry j % history
 };
 
+/* Every container is sized when the tracker is constructed, from the largest
+   number of peaks one frame can hold (maxPeaks) and the largest minimum track
+   length (maxMinTrackLength), and nothing grows afterwards. The persistent
+   allocator owns the state that outlives a call; the allocator passed to a call
+   serves only temporaries that die with it. */
 class PartialTracking
 {
   using ArrayXd = Eigen::ArrayXd;
@@ -59,8 +57,23 @@ class PartialTracking
   using vector = rt::vector<T>;
 
 public:
-  PartialTracking(Allocator& alloc)
-      : mTracks(alloc), mPrevPeaks(0, alloc), mPrevTracks(0, alloc)
+  /* Tracks that can exist at once, and so ring slots: at most maxPeaks are
+     active (each holds a distinct peak of the latest frame), and at most
+     2 * maxPeaks dead tracks at least minTrackLength frames long wait in the
+     latency window to be read (each was alive for minTrackLength frames before
+     dying inside a window of minTrackLength frames, and no frame holds more
+     than maxPeaks live tracks). Dead tracks shorter than minTrackLength are
+     never read and are dropped as they die. */
+  static index trackCapacity(index maxPeaks) { return 3 * maxPeaks + 3; }
+
+  PartialTracking(index maxPeaks, index maxMinTrackLength, Allocator& persistent)
+      : mMaxPeaks(maxPeaks), mHistory(maxMinTrackLength + 1),
+        mCapacity(trackCapacity(maxPeaks)),
+        mTracks(asUnsigned(mCapacity), persistent),
+        mRing(asUnsigned(mCapacity * mHistory), persistent),
+        mFreeSlots(asUnsigned(mCapacity), persistent),
+        mPrevPeaks(asUnsigned(maxPeaks), persistent),
+        mPrevTracks(asUnsigned(maxPeaks), persistent)
   {}
 
   void init()
@@ -68,9 +81,11 @@ public:
     using namespace std;
 
     mCurrentFrame = 0;
-    mTracks.clear();
-    mPrevPeaks.clear();
-    mPrevTracks.clear();
+    mNumTracks = 0;
+    mNumPrev = 0;
+    mNumFree = mCapacity;
+    for (index i = 0; i < mCapacity; i++)
+      mFreeSlots[asUnsigned(i)] = mCapacity - 1 - i;
     mZetaA = 0;
     mZetaF = 0;
     mDelta = 0;
@@ -80,6 +95,15 @@ public:
   }
 
   index minTrackLength() { return mMinTrackLength; }
+  index maxMinTrackLength() const { return mHistory - 1; }
+  index maxPeaks() const { return mMaxPeaks; }
+
+  /* Counters of what a capacity limit did (see the header comments). */
+  index evictions() const { return mEvictions; }
+  index droppedBirths() const { return mDroppedBirths; }
+  index highWaterTracks() const { return mHighWaterTracks; }
+  index trackIdsIssued() const { return mLastTrackId - 1; }
+  index historyMisses() const { return mHistoryMisses; }
 
   void processFrame(vector<SinePeak>& peaks, double maxAmp,
                     index minTrackLength, double birthLowThreshold,
@@ -102,39 +126,126 @@ public:
       assignGreedy(peaks, maxAmp, alloc);
     else
       assignMunkres(peaks, maxAmp, alloc);
+    dropShortDead();
+    mHighWaterTracks = std::max(mHighWaterTracks, mNumTracks);
     mCurrentFrame++;
   }
 
   void prune()
   {
-    auto iterator =
-        std::remove_if(mTracks.begin(), mTracks.end(), [&](SineTrack track) {
-          return (track.endFrame >= 0 &&
-                  track.endFrame <= mCurrentFrame - mMinTrackLength);
-        });
-    mTracks.erase(iterator, mTracks.end());
+    index kept = 0;
+    for (index i = 0; i < mNumTracks; i++)
+    {
+      SineTrack& track = mTracks[asUnsigned(i)];
+      if (track.endFrame >= 0 &&
+          track.endFrame <= mCurrentFrame - mMinTrackLength)
+        release(track);
+      else
+        mTracks[asUnsigned(kept++)] = track;
+    }
+    mNumTracks = kept;
   }
 
-
-  vector<SinePeak> getActivePeaks(Allocator& alloc)
+  /* `sinePeaks` is cleared and filled; reserve it to maxPeaks beforehand. At
+     most one peak per track is read, and the peaks read belong to one frame,
+     so there are at most maxPeaks of them. */
+  void getActivePeaks(vector<SinePeak>& sinePeaks)
   {
-    vector<SinePeak> sinePeaks(0, alloc);
-    index            latencyFrame = mCurrentFrame - mMinTrackLength;
-    if (latencyFrame < 0) return sinePeaks;
-    for (auto&& track : mTracks)
+    sinePeaks.clear();
+    index latencyFrame = mCurrentFrame - mMinTrackLength;
+    if (latencyFrame < 0) return;
+    for (index i = 0; i < mNumTracks; i++)
     {
+      const SineTrack& track = mTracks[asUnsigned(i)];
       if (track.startFrame > latencyFrame) continue;
       if (track.endFrame >= 0 && track.endFrame <= latencyFrame) continue;
       if (track.endFrame >= 0 &&
           track.endFrame - track.startFrame < mMinTrackLength)
         continue;
-      sinePeaks.push_back(
-          track.peaks[asUnsigned(latencyFrame - track.startFrame)]);
+      index j = latencyFrame - track.startFrame;
+      // The track keeps its last mHistory peaks: j is in range unless the
+      // minimum track length grew past the ring (it is clamped by the caller).
+      if (j < track.count - mHistory || j >= track.count)
+      {
+        mHistoryMisses++;
+        continue;
+      }
+      sinePeaks.push_back(peakAt(track, j));
     }
-    return sinePeaks;
   }
 
 private:
+  SinePeak& peakAt(const SineTrack& track, index j)
+  {
+    return mRing[asUnsigned(track.slot * mHistory + j % mHistory)];
+  }
+
+  void push(SineTrack& track, const SinePeak& peak)
+  {
+    peakAt(track, track.count) = peak;
+    track.count++;
+  }
+
+  void release(SineTrack& track)
+  {
+    mFreeSlots[asUnsigned(mNumFree++)] = track.slot;
+  }
+
+  /* A new track: a header in order at the end of the list and a free ring. When
+     the capacity (see trackCapacity) is reached, which valid input at a
+     constant minTrackLength cannot do, the dead track waiting longest is
+     dropped to make room; with none dead the birth is dropped. */
+  SineTrack* newTrack(index startFrame, index id)
+  {
+    if (mNumFree == 0 || mNumTracks == mCapacity)
+    {
+      index victim = -1;
+      for (index i = 0; i < mNumTracks; i++)
+      {
+        const SineTrack& t = mTracks[asUnsigned(i)];
+        if (!t.active && t.endFrame >= 0 &&
+            (victim < 0 || t.endFrame < mTracks[asUnsigned(victim)].endFrame))
+          victim = i;
+      }
+      if (victim < 0)
+      {
+        mDroppedBirths++;
+        return nullptr;
+      }
+      release(mTracks[asUnsigned(victim)]);
+      for (index i = victim + 1; i < mNumTracks; i++)
+        mTracks[asUnsigned(i - 1)] = mTracks[asUnsigned(i)];
+      mNumTracks--;
+      mEvictions++;
+    }
+    SineTrack& t = mTracks[asUnsigned(mNumTracks++)];
+    t.startFrame = startFrame;
+    t.endFrame = -1;
+    t.active = true;
+    t.assigned = true;
+    t.trackId = id;
+    t.slot = mFreeSlots[asUnsigned(--mNumFree)];
+    t.count = 0;
+    return &t;
+  }
+
+  /* Tracks that died before they were minTrackLength frames long are never
+     read, and nothing else looks at a dead track: drop them as they die. */
+  void dropShortDead()
+  {
+    index kept = 0;
+    for (index i = 0; i < mNumTracks; i++)
+    {
+      SineTrack& track = mTracks[asUnsigned(i)];
+      if (!track.active && track.endFrame >= 0 &&
+          track.endFrame - track.startFrame < mMinTrackLength)
+        release(track);
+      else
+        mTracks[asUnsigned(kept++)] = track;
+    }
+    mNumTracks = kept;
+  }
+
   void updateVariances()
   {
     using namespace std;
@@ -149,16 +260,18 @@ private:
     using namespace std;
 
     typedef Array<int, Dynamic, Dynamic> ArrayXXb;
-    for (auto&& track : mTracks) { track.assigned = false; }
+    for (index k = 0; k < mNumTracks; k++)
+      mTracks[asUnsigned(k)].assigned = false;
 
-    if (mPrevPeaks.empty())
+    if (mNumPrev == 0)
     {
-      mPrevPeaks = sinePeaks;
-      mPrevTracks = vector<index>(sinePeaks.size(), 0, alloc);
+      for (size_t k = 0; k < sinePeaks.size(); k++) mPrevPeaks[k] = sinePeaks[k];
+      for (size_t k = 0; k < sinePeaks.size(); k++) mPrevTracks[k] = 0;
+      mNumPrev = asSigned(sinePeaks.size());
       return;
     }
 
-    index                   N = asSigned(mPrevPeaks.size());
+    index                   N = mNumPrev;
     index                   M = asSigned(sinePeaks.size());
     ScopedEigenMap<ArrayXd> peakFreqs(M, alloc);
     ScopedEigenMap<ArrayXd> peakAmps(M, alloc);
@@ -222,14 +335,15 @@ private:
         if (useful(i, assignment(i)) && mPrevTracks[asUnsigned(i)] > 0 &&
             mPrevPeaks[asUnsigned(i)].assigned)
         {
-          for (auto& t : mTracks)
+          for (index k = 0; k < mNumTracks; k++)
           {
+            SineTrack& t = mTracks[asUnsigned(k)];
             if (t.trackId == mPrevTracks[asUnsigned(i)])
             {
               trackAssignment[asUnsigned(p)] = t.trackId;
               sinePeaks[asUnsigned(p)].assigned = true;
               t.assigned = true;
-              t.peaks.push_back(sinePeaks[asUnsigned(p)]);
+              push(t, sinePeaks[asUnsigned(p)]);
             }
           }
         }
@@ -237,31 +351,31 @@ private:
                  !mPrevPeaks[asUnsigned(i)].assigned)
         {
           mLastTrackId = mLastTrackId + 1;
-          auto newTrack = SineTrack{vector<SinePeak>(2, alloc),
-                                    mCurrentFrame - 1,
-                                    -1,
-                                    true,
-                                    true,
-                                    mLastTrackId};
-          newTrack.peaks[0] = mPrevPeaks[asUnsigned(i)];
-          newTrack.peaks[1] = sinePeaks[asUnsigned(p)];
-          mTracks.push_back(newTrack);
+          SineTrack* newT = newTrack(mCurrentFrame - 1, mLastTrackId);
+          if (newT)
+          {
+            push(*newT, mPrevPeaks[asUnsigned(i)]);
+            push(*newT, sinePeaks[asUnsigned(p)]);
+            trackAssignment[asUnsigned(p)] = newT->trackId;
+          }
           sinePeaks[asUnsigned(p)].assigned = true;
-          trackAssignment[asUnsigned(p)] = newTrack.trackId;
         }
       }
     }
     // dying tracks
-    for (auto&& track : mTracks)
+    for (index k = 0; k < mNumTracks; k++)
     {
+      SineTrack& track = mTracks[asUnsigned(k)];
       if (track.active && !track.assigned)
       {
         track.active = false;
         track.endFrame = mCurrentFrame;
       }
     }
-    mPrevTracks = trackAssignment;
-    mPrevPeaks = sinePeaks;
+    for (size_t k = 0; k < trackAssignment.size(); k++)
+      mPrevTracks[k] = trackAssignment[k];
+    for (size_t k = 0; k < sinePeaks.size(); k++) mPrevPeaks[k] = sinePeaks[k];
+    mNumPrev = M;
     mPrevMaxAmp = maxAmp;
   }
 
@@ -275,17 +389,24 @@ private:
                     Allocator& alloc)
   {
     using namespace std;
+    index nActive = 0;
+    for (index k = 0; k < mNumTracks; k++)
+      if (mTracks[asUnsigned(k)].active) nActive++;
     rt::vector<tuple<double, SineTrack*, SinePeak*>> distances(0, alloc);
-    for (auto&& track : mTracks) { track.assigned = false; }
-    for (auto& track : mTracks)
+    distances.reserve(asUnsigned(nActive) * sinePeaks.size());
+    for (index k = 0; k < mNumTracks; k++)
+      mTracks[asUnsigned(k)].assigned = false;
+    for (index k = 0; k < mNumTracks; k++)
     {
+      SineTrack& track = mTracks[asUnsigned(k)];
       if (track.active)
       {
+        const SinePeak& last = peakAt(track, track.count - 1);
         for (auto&& peak : sinePeaks)
         {
           double dist =
-              1 - exp(-pow(track.peaks.back().freq - peak.freq, 2) / mVarF -
-                      pow(track.peaks.back().logMag - peak.logMag, 2) / mVarA);
+              1 - exp(-pow(last.freq - peak.freq, 2) / mVarF -
+                      pow(last.logMag - peak.logMag, 2) / mVarA);
           distances.push_back(std::make_tuple(dist, &track, &peak));
         }
       }
@@ -303,42 +424,46 @@ private:
           get<0>(pairing) <
               (1 - (1 - mDelta) * get<0>(pairing))) // useful vs spurious
       {
-        get<1>(pairing)->peaks.push_back(*get<2>(pairing));
+        push(*get<1>(pairing), *get<2>(pairing));
         get<1>(pairing)->assigned = true;
         get<2>(pairing)->assigned = true;
       }
     }
     // new tracks
-    // index nBorn = 0, nDead = 0;
     for (auto&& peak : sinePeaks)
     {
       if (!peak.assigned && peak.logMag > birthThreshold(peak, maxAmp))
       {
-        // nBorn++;
-        mTracks.push_back(SineTrack{vector<SinePeak>(1, peak, alloc),
-                                    static_cast<int>(mCurrentFrame), -1, true,
-                                    true, mLastTrackId++});
+        SineTrack* t = newTrack(static_cast<int>(mCurrentFrame), mLastTrackId++);
+        if (t) push(*t, peak);
       }
     }
     // diying tracks
-    for (auto&& track : mTracks)
+    for (index k = 0; k < mNumTracks; k++)
     {
+      SineTrack& track = mTracks[asUnsigned(k)];
       if (track.active && !track.assigned)
       {
-        // nDead++;
         track.active = false;
         track.endFrame = mCurrentFrame;
       }
     }
   }
 
-  index             mMinTrackLength{15};
-  index             mCurrentFrame{0};
-  vector<SineTrack> mTracks;
-  bool              mInitialized{false};
-  vector<SinePeak>  mPrevPeaks;
-  vector<index>     mPrevTracks;
-  //  Munkres           mMunkres;
+  index              mMaxPeaks;
+  index              mHistory;
+  index              mCapacity;
+  index              mMinTrackLength{15};
+  index              mCurrentFrame{0};
+  vector<SineTrack>  mTracks; // mNumTracks of them, in birth order
+  index              mNumTracks{0};
+  vector<SinePeak>   mRing;   // mCapacity rings of mHistory peaks
+  vector<index>      mFreeSlots;
+  index              mNumFree{0};
+  bool               mInitialized{false};
+  vector<SinePeak>   mPrevPeaks;
+  vector<index>      mPrevTracks;
+  index              mNumPrev{0};
   double mZetaA{0};
   double mVarA{0};
   double mZetaF{0};
@@ -349,6 +474,10 @@ private:
   double mBirthLowThreshold{-24.};
   double mBirthHighThreshold{-60.};
   double mBirthRange{36.};
+  index  mEvictions{0};
+  index  mDroppedBirths{0};
+  index  mHighWaterTracks{0};
+  index  mHistoryMisses{0};
 };
 } // namespace algorithm
 } // namespace fluid

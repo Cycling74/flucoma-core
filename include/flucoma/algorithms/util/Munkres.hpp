@@ -30,7 +30,8 @@ public:
   Munkres(index rows, index cols, Allocator& alloc)
       : mN{std::max(rows, cols)}, mCost{mN, mN, alloc}, mRowMin{mN, alloc},
         mColMin{mN, alloc}, mMask{mN, mN, alloc}, mPath{2 * mN + 1, 2, alloc},
-        mRowCover{mN, alloc}, mColCover{mN, alloc}
+        mRowCover{mN, alloc}, mColCover{mN, alloc}, mTmpRow{mN, alloc},
+        mTmpCol{mN, alloc}
   {
     //    reset();
   }
@@ -130,11 +131,11 @@ public:
     return nCovered >= mMask.rows() || nCovered >= mMask.cols();
   }
 
-  intPair step4(Allocator& alloc)
+  intPair step4(Allocator&)
   {
-    int                            row = -1, col = -1;
-    intPair                        result = std::make_pair(row, col);
-    ScopedEigenMap<Eigen::ArrayXi> r(mMask.cols(), alloc);
+    int                             row = -1, col = -1;
+    intPair                         result = std::make_pair(row, col);
+    ScopedEigenMap<Eigen::ArrayXi>& r = mTmpRow;
     while (true)
     {
       intPair pos = findZero();
@@ -160,14 +161,14 @@ public:
   }
 
 
-  void step5(const intPair Z, Allocator& alloc)
+  void step5(const intPair Z, Allocator&)
   {
     int row = -1, col = -1;
     int pathCount = 0;
     mPath(pathCount, 0) = Z.first;
     mPath(pathCount, 1) = Z.second;
-    ScopedEigenMap<Eigen::ArrayXi> tmpCol(mMask.rows(), alloc);
-    ScopedEigenMap<Eigen::ArrayXi> r(mMask.cols(), alloc);
+    ScopedEigenMap<Eigen::ArrayXi>& tmpCol = mTmpCol;
+    ScopedEigenMap<Eigen::ArrayXi>& r = mTmpRow;
     while (true)
     {
       int tmp = mPath(pathCount, 1);
@@ -268,6 +269,8 @@ private:
   ScopedEigenMap<Eigen::ArrayXXi> mPath;
   ScopedEigenMap<Eigen::ArrayXi>  mRowCover;
   ScopedEigenMap<Eigen::ArrayXi>  mColCover;
+  ScopedEigenMap<Eigen::ArrayXi>  mTmpRow; // step4 and step5's scratch rows,
+  ScopedEigenMap<Eigen::ArrayXi>  mTmpCol; // allocated once, not per call
 };
 } // namespace algorithm
 } // namespace fluid
