@@ -49,11 +49,11 @@ class AudioTransport
 public:
   AudioTransport(index maxFFTSize, Allocator& alloc)
       : mWindowSize(maxFFTSize), mFFTSize(maxFFTSize),
-        mBins(maxFFTSize / 2 + 1), mFFT(maxFFTSize),
-        mSTFT(maxFFTSize, maxFFTSize, maxFFTSize / 2),
-        mISTFT(maxFFTSize, maxFFTSize, maxFFTSize / 2),
+        mBins(maxFFTSize / 2 + 1), mFFT(maxFFTSize, alloc),
+        mSTFT(maxFFTSize, maxFFTSize, maxFFTSize / 2, 0, alloc),
+        mISTFT(maxFFTSize, maxFFTSize, maxFFTSize / 2, 0, alloc),
         mReassignSTFT(maxFFTSize, maxFFTSize, maxFFTSize / 2,
-                      static_cast<index>(WindowFuncs::WindowTypes::kHannD)),
+                      static_cast<index>(WindowFuncs::WindowTypes::kHannD), alloc),
         mBinFreqs(maxFFTSize / 2 + 1, alloc), mWindow(maxFFTSize, alloc),
         mWindowSquared(maxFFTSize, alloc), mPhase(maxFFTSize / 2 + 1, alloc),
         mPhaseDiff(maxFFTSize / 2 + 1, alloc),
