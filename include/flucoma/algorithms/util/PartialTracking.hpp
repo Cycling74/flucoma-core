@@ -434,7 +434,7 @@ private:
     {
       if (!peak.assigned && peak.logMag > birthThreshold(peak, maxAmp))
       {
-        SineTrack* t = newTrack(static_cast<int>(mCurrentFrame), mLastTrackId++);
+        SineTrack* t = newTrack(mCurrentFrame, mLastTrackId++);
         if (t) push(*t, peak);
       }
     }
