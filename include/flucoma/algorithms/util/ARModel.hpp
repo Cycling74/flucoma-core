@@ -203,12 +203,18 @@ private:
     autocorrelation(0) = pN;
     std::rotate(autocorrelation.data(), autocorrelation.data() + 1,
                 autocorrelation.data() + mOrder);
-    mParameters.head(mOrder) = mat.llt().solve(autocorrelation.head(mOrder));
+    // Factor in place: the decomposition overwrites the diagonal and lower triangle of
+    // `mat`, so the corner the variance reads is kept first; the rest of its first row is
+    // in the upper triangle, which the decomposition does not touch.
+    const double matCorner = mat(0, 0);
+    Eigen::LLT<Eigen::Ref<MatrixXd>> llt(mat);
+    mParameters.head(mOrder) = autocorrelation.head(mOrder);
+    llt.solveInPlace(mParameters.head(mOrder));
 
     if (updateVariance)
     {
       // Calculate variance
-      double variance = mat(0, 0);
+      double variance = matCorner;
 
       for (index i = 0; i < mOrder - 1; i++)
         variance -= mParameters(i) * mat(0, i + 1);
