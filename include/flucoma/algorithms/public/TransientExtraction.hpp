@@ -36,7 +36,7 @@ public:
   TransientExtraction(index maxOrder, index maxBlockSize, index maxPadSize,
       Allocator& alloc = FluidDefaultAllocator())
       : mModel(maxOrder, maxBlockSize + (2 * maxPadSize), alloc),
-        mInput(asUnsigned(maxBlockSize + (2 * maxPadSize) + maxOrder), alloc),
+        mInput(asUnsigned(maxBlockSize + (2 * maxPadSize) + maxOrder + readAhead(maxOrder)), alloc),
         mDetect(asUnsigned(maxBlockSize), alloc),
         mForwardError(asUnsigned(maxBlockSize + maxOrder), alloc),
         mBackwardError(asUnsigned(maxBlockSize + maxOrder), alloc),
@@ -139,6 +139,15 @@ public:
   }
 
   bool initialized() const { return mInitialized; }
+
+  // Back to the state after construction: the input history and the detection
+  // are zero. Call init() afterwards. Allocates nothing.
+  void clearHistory()
+  {
+    std::fill(mInput.begin(), mInput.end(), 0.0);
+    std::fill(mDetect.begin(), mDetect.end(), 0.0);
+    mCount = 0;
+  }
 
 private:
   void frame(const double* input, index inSize)
@@ -444,9 +453,13 @@ private:
     }
   }
 
+  // The detection reads up to order + half a window past the end of the analysed input, which
+  // reaches beyond it whenever the padding is under that; the history keeps zeros there.
+  static index readAhead(index order) { return order + order / 2; }
+
   void resizeStorage()
   {
-    mInput.resize(asUnsigned(analysisSize() + modelOrder()), 0.0);
+    mInput.resize(asUnsigned(analysisSize() + modelOrder() + readAhead(modelOrder())), 0.0);
     mDetect.resize(asUnsigned(hopSize()), 0.0);
     mForwardError.resize(asUnsigned(mBlockSize + modelOrder()), 0.0);
     mBackwardError.resize(asUnsigned(mBlockSize + modelOrder()), 0.0);
@@ -456,7 +469,7 @@ private:
 
   ARModel mModel;
 
-  std::mt19937_64 mRandomGenerator{std::random_device()()};
+  std::mt19937_64 mRandomGenerator{0x464c75436f4d61ULL}; // never drawn from; fixed so construction is deterministic
 
   index mBlockSize{0};
   index mPadSize{0};
